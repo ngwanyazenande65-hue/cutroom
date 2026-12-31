@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Cutroom: video clipper</title>
+<style>
+:root{--bg:#16213a;--card:#22304f;--ink:#f3f6ff;--go:#ffd23f}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:480px;margin:auto;padding:24px 16px}
+h1{font:800 2.4rem/1 'Arial Narrow',system-ui;margin:0;border-bottom:8px dashed var(--go);padding-bottom:12px}
+input,select,button{width:100%;box-sizing:border-box;font:inherit;margin:8px 0;padding:14px;border-radius:6px;border:0;background:var(--card);color:var(--ink)}
+button{background:var(--go);color:#16213a;font-weight:700}
+button:disabled{opacity:.5}
+video.out{width:100%;border-radius:8px;margin-top:20px}
+a{color:var(--go);font-weight:700}
+canvas{width:45%;display:block;margin:auto}
+#src{position:fixed;width:2px;height:2px;opacity:0}
+</style>
+</head>
+<body>
+<main>
+<h1>Cutroom</h1>
+<p>Pick your video. Cutroom finds the liveliest parts by sound and cuts them into vertical clips.</p>
+<input type="file" id="file" accept="video/*">
+<label>Clip length
+<select id="len"><option value="15">15 seconds</option><option value="30" selected>30 seconds</option><option value="45">45 seconds</option></select></label>
+<label>Framing
+<select id="fit"><option value="cover">Fill screen (crops sides)</option><option value="contain">Show whole picture</option></select></label>
+<button id="go">Make 3 clips</button>
+<p id="status" role="status"></p>
+<canvas id="cv" width="720" height="1280" hidden></canvas>
+<div id="results"></div>
+<video id="src" playsinline></video>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const v=$('src'),cv=$('cv'),g=cv.getContext('2d');
+let ac,dest;
+
+function setup(){
+  if(ac)return;
+  ac=new AudioContext();
+  dest=ac.createMediaStreamDestination();
+  ac.createMediaElementSource(v).connect(dest);
+}
+
+async function findMoments(file,len){
+  const buf=await ac.decodeAudioData(await file.arrayBuffer());
+  const d=buf.getChannelData(0),step=Math.floor(buf.sampleRate/2),e=[];
+  for(let i=0;i<d.length;i+=step){
+    let s=0,n=Math.min(step,d.length-i);
+    for(let j=i;j<i+n;j++)s+=d[j]*d[j];
+    e.push(Math.sqrt(s/n));
+  }
+  const w=len*2,avg=a=>a.reduce((x,y)=>x+y,0)/a.length,all=[];
+  for(let i=0;i===0||i+w<=e.length;i+=2){
+    const p=e.slice(i,i+w),m=avg(p);
+    const swing=avg(p.map(x=>Math.abs(x-m)));
+    all.push({start:i/2,score:m+swing+0.5*avg(p.slice(0,6))});
+  }
+  const picks=[];
+  for(const c of all.sort((a,b)=>b.score-a.score)){
+    if(picks.every(p=>Math.abs(p.start-c.start)>=len))picks.push(c);
+    if(picks.length===3)break;
+  }
+  return picks;
+}
+
+function draw(){
+  const f=$('fit').value==='cover'?Math.max:Math.min;
+  const s=f(720/v.videoWidth,1280/v.videoHeight);
+  const w=v.videoWidth*s,h=v.videoHeight*s;
+  g.fillStyle='#000';g.fillRect(0,0,720,1280);
+  g.drawImage(v,(720-w)/2,(1280-h)/2,w,h);
+}
+
+async function record(start,len){
+  await new Promise(r=>{v.onseeked=r;v.currentTime=start+0.01});
+  draw();
+  const stream=new MediaStream([...cv.captureStream(30).getTracks(),...dest.stream.getTracks()]);
+  const type=['video/mp4','video/webm'].find(t=>MediaRecorder.isTypeSupported(t));
+  const rec=new MediaRecorder(stream,{mimeType:type,videoBitsPerSecond:5e6}),parts=[];
+  rec.ondataavailable=x=>parts.push(x.data);
+  const done=new Promise(r=>rec.onstop=r);
+  await v.play();
+  rec.start();
+  await new Promise(r=>(function loop(){
+    draw();
+    if(v.ended||v.currentTime>=start+len)r();else requestAnimationFrame(loop);
+  })());
+  rec.stop();v.pause();
+  await done;
+  return new Blob(parts,{type});
+}
+
+$('go').onclick=async()=>{
+  const file=$('file').files[0],len=+$('len').value,say=t=>$('status').textContent=t;
+  if(!file)return say('Choose a video first.');
+  $('go').disabled=true;$('results').innerHTML='';
+  try{
+    setup();await ac.resume();
+    v.src=URL.createObjectURL(file);
+    await new Promise((r,x)=>{v.onloadeddata=r;v.onerror=x;v.load()});
+    say('Listening for the best moments…');
+    const picks=await findMoments(file,len);
+    cv.hidden=false;
+    for(const [i,p] of picks.entries()){
+      say(`Cutting clip ${i+1} of ${picks.length}. Keep this screen open.`);
+      const blob=await record(p.start,len),url=URL.createObjectURL(blob);
+      const name=`clip${i+1}.${blob.type.includes('mp4')?'mp4':'webm'}`;
+      $('results').insertAdjacentHTML('beforeend',`<video class="out" controls playsinline src="${url}"></video><p><a href="${url}" download="${name}">Download clip ${i+1}</a></p>`);
+    }
+    say('Done. Watch each clip and post your favourite.');
+  }catch(err){
+    say('That video could not be processed. Try a shorter MP4 with sound, in Chrome.');
+  }
+  cv.hidden=true;$('go').disabled=false;
+};
+</script>
+</body>
+</html>
